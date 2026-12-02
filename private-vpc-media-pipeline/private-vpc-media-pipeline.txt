@@ -1,0 +1,145 @@
+private-vpc-media-pipeline
+├── README.md
+# Private-VPC Media & Metadata Ingestion Pipeline
+
+A serverless pipeline where Lambda runs in **private subnets with no NAT Gateway**,
+reaching S3 and DynamoDB through free **Gateway VPC Endpoints**.
+
+## Architecture
+
+Upload -> S3 (uploads/) -> SQS -> Lambda (private subnets) -> DynamoDB
+                            |
+                     Dead-letter queue -> CloudWatch alarm
+
+## Services used
+VPC, S3, SQS, Lambda, DynamoDB, IAM, CloudWatch
+
+## Key design decisions
+- **Gateway Endpoints instead of NAT**: free, private, saves about $32/month.
+- **Route table has no 0.0.0.0/0 route**: the function has no internet path.
+- **SQS between S3 and Lambda**: buffers bursts and retries failures.
+- **Dead-letter queue (max receives 3)** plus a CloudWatch alarm for failed files.
+- **Least-privilege IAM**: only GetObject on `uploads/*`, PutItem on one table,
+  and the SQS actions on one queue.
+- Queue visibility timeout (180s) is 6x the Lambda timeout (30s).
+
+## Proof of isolation
+A temporary test call to https://example.com from inside the function failed
+(`INTERNET: blocked`), while S3 and DynamoDB calls in the same invocation
+succeeded (`Ingested uploads/...`).
+
+## Setup order
+1. VPC (VPC only), 2 private subnets, route table, S3 + DynamoDB Gateway endpoints, security group
+2. S3 bucket with `uploads/` folder, DynamoDB table (`objectKey` String)
+3. SQS DLQ, then main queue with `sqs/queue-access-policy.json`
+4. IAM role using `iam/` policies
+5. Lambda (Python 3.12, 256 MB, 30 s, VPC enabled, env var `TABLE_NAME`)
+6. SQS trigger on Lambda, S3 notification from `s3/bucket-notification.json`
+7. CloudWatch alarm on the DLQ
+
+Replace `<eu-north-1>`, `<755933694779>`, and `<media-pipeline-101-755933694779-eu-north-1-an>` with your own values.
+
+## What I learned
+- Lambda's SQS polling and log delivery happen outside the VPC, so they need no endpoints.
+- A syntax error sends messages to the DLQ and triggers the alarm, so the failure path works.
+├── .gitignore
+*.pem
+*.key
+.env
+.aws/
+credentials
+*.zip
+.DS_Store
+├── lambda
+│   └── lambda_function.py
+import json
+import os
+import urllib.parse
+from datetime import datetime, timezone
+
+import boto3
+
+s3 = boto3.client("s3")
+table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+
+def lambda_handler(event, context):
+    for record in event["Records"]:  # each record is one SQS message
+        body = json.loads(record["body"])
+
+        # S3's test event has no "Records" key; skip it safely
+        for s3_event in body.get("Records", []):
+            bucket = s3_event["s3"]["bucket"]["name"]
+            key = urllib.parse.unquote_plus(s3_event["s3"]["object"]["key"])
+
+            head = s3.head_object(Bucket=bucket, Key=key)
+
+            item = {
+                "objectKey": key,
+                "bucket": bucket,
+                "sizeBytes": head["ContentLength"],
+                "contentType": head.get("ContentType", "unknown"),
+                "etag": head["ETag"].strip('"'),
+                "lastModified": head["LastModified"].isoformat(),
+                "ingestedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            table.put_item(Item=item)
+            print(f"Ingested {key}: {item['sizeBytes']} bytes, {item['contentType']}")
+
+    return {"status": "ok"}
+├── iam
+│   ├── lambda-trust-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Service": "lambda.amazonaws.com"},
+    "Action": "sts:AssumeRole"
+  }]
+}
+│   └── lambda-access-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::<media-pipeline-101-755933694779-eu-north-1-an>/uploads/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "dynamodb:PutItem",
+      "Resource": "arn:aws:dynamodb:<eu-north-1>:<755933694779>:table/MediaMetadata"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+      "Resource": "arn:aws:sqs:<eu-north-1>:<755933694779>:media-ingest-queue"
+    }
+  ]
+}
+├── sqs
+│   └── queue-access-policy.json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Service": "s3.amazonaws.com"},
+    "Action": "sqs:SendMessage",
+    "Resource": "arn:aws:sqs:<eu-north-1>:<755933694779>:media-ingest-queue",
+    "Condition": {
+      "ArnLike": {"aws:SourceArn": "arn:aws:s3:::<media-pipeline-101-755933694779-eu-north-1-an>"},
+      "StringEquals": {"aws:SourceAccount": "<755933694779>"}
+    }
+  }]
+}
+├── s3
+│   └── bucket-notification.json
+{
+  "QueueConfigurations": [{
+    "Id": "uploads-to-sqs",
+    "QueueArn": "arn:aws:sqs:<eu-north-1>:<755933694779>:media-ingest-queue",
+    "Events": ["s3:ObjectCreated:*"],
+    "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "uploads/"}]}}
+  }]
+}
